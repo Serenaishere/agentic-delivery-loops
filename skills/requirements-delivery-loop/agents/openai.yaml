@@ -1,0 +1,4 @@
+interface:
+  display_name: "Requirements Delivery Loop"
+  short_description: "Deliver an ordered requirement queue through review"
+  default_prompt: "Use $requirements-delivery-loop to resume or claim the next requirement and carry it through settled Review Agent approval."

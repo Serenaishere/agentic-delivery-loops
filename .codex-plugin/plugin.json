@@ -1,0 +1,36 @@
+{
+  "name": "agentic-delivery-loops",
+  "version": "0.1.0",
+  "description": "Stateful Codex workflows for GitLab delivery and Feishu-hosted Review Agents.",
+  "author": {
+    "name": "Serenaishere",
+    "url": "https://github.com/Serenaishere"
+  },
+  "homepage": "https://github.com/Serenaishere/agentic-delivery-loops",
+  "repository": "https://github.com/Serenaishere/agentic-delivery-loops",
+  "license": "Apache-2.0",
+  "keywords": [
+    "codex",
+    "feishu",
+    "gitlab",
+    "multica",
+    "code-review",
+    "delivery-loop"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agentic Delivery Loops",
+    "shortDescription": "Bridge Codex delivery with Feishu review agents.",
+    "longDescription": "Turns GitLab MR review and ordered requirement delivery into resumable, SHA-bound loops across Codex, Feishu, and a Multica-backed Review Agent while preserving human merge and production safety gates.",
+    "developerName": "Serenaishere",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Run the review bridge for my current GitLab MR.",
+      "Continue the next ready requirement through settled review."
+    ]
+  }
+}

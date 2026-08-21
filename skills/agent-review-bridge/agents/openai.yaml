@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Review Bridge"
+  short_description: "Bridge a GitLab MR to a Feishu Review Agent"
+  default_prompt: "Use $agent-review-bridge to submit my current GitLab MR for review and handle the resulting feedback safely."
