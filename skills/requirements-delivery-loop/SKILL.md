@@ -30,14 +30,14 @@ Turn a prepared requirement list into a resumable software-delivery state machin
 3. Implement the requirement, run relevant verification, inspect the full diff, commit, push, and create an MR to the target branch. Record the branch, MR IID, and full HEAD SHA in local state.
 4. Read and invoke `../agent-review-bridge/SKILL.md`. Do not handcraft bot mentions or bypass its idempotency and dual-channel listener.
 5. For `changes_required`, validate the feedback and continue on the same branch/MR. Test and push before starting the next review round.
-6. For a stable `review_approved` or `waiting_confirmation` bound to the current full SHA, record completion evidence with `done`. Never reuse approval evidence from an older SHA.
+6. For `review_approved` or `waiting_confirmation` bound to the current full SHA, record completion evidence with `done` after the bridge returns `approval_settled=true`. This is immediate under the default zero-second retraction grace; a configured nonzero grace delays completion but not feedback visibility. Never reuse approval evidence from an older SHA.
 7. Claim the next independent requirement. Always branch it from the latest remote target branch; if it depends on an unmerged MR, pause and disclose the dependency instead of silently creating a stacked branch.
 
 Read [safety-gates.md](references/safety-gates.md) before unattended or scheduled execution and whenever external state is inconsistent.
 
 ## Completion and authority
 
-- A requirement leaves the active slot only after stable Review Agent approval evidence for its current SHA is recorded.
+- A requirement leaves the active slot only after Review Agent approval evidence for its current SHA is recorded. The bridge applies the configured retraction grace, which defaults to zero seconds.
 - Final GitLab merge remains a human decision. The loop does not click cards or merge MRs.
 - Never force-push, push directly to the target branch, delete unconfirmed work, execute production DML/migrations, or alter production configuration without explicit authorization.
 - Queue files, question files, locks, state, logs, and local workflow code must not enter the business MR.

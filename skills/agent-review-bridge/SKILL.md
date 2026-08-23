@@ -25,14 +25,20 @@ Turn the handoff between Codex, GitLab, Feishu, and a Multica-backed Review Agen
 
    Pass `--chat-name` and `--bot-name`, or configure their environment variables. Add `--branch-url` only when the origin URL cannot be converted to a GitLab branch URL.
 2. Preserve the returned state file and message ID. The helper sends idempotently for `branch + full HEAD + bot identity`, verifies the bot mention, and watches both nested replies and newer chat messages.
+   It emits a flushed `feedback_detected` JSON event as soon as feedback is classified;
+   relay that event to the user immediately instead of waiting for the command's final JSON.
 3. Handle the returned status:
 
    - `changes_required`: validate each finding, modify the same branch and MR, test, commit, push, verify the new SHA, then request another review.
-   - `review_approved` or `waiting_confirmation`: finish only when `approval_settled=true` for the current SHA.
+   - `review_approved` or `waiting_confirmation`: the default zero-second retraction grace returns immediately with `approval_settled=true`. When a nonzero grace is configured, report the provisional event immediately and finish only after `feedback_settled` for the current SHA.
    - `verify_merge`: query GitLab's structured MR state; never infer a merge from prose alone.
    - `unknown_feedback`: preserve the original response and ask the user to interpret it.
    - `timeout` or API error: inspect the existing message and state before deciding whether a resend is safe.
 4. Return the final status, full reviewed SHA, message ID, test evidence, and unresolved risks to the caller.
+
+The bridge is a resumable CLI, not a resident Feishu event service. A Goal, automation, or
+other caller that must react to later retractions should resume `wait --state-file ...` from
+the saved cursor. A newer change request remains authoritative and continues the same branch/MR.
 
 Read [review-protocol.md](references/review-protocol.md) when integrating another Review Agent or diagnosing missing, duplicated, stale, or retracted feedback.
 

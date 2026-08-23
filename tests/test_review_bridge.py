@@ -1,3 +1,4 @@
+import subprocess
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -360,3 +361,203 @@ def test_chat_pagination_keeps_position_zero_as_boundary(monkeypatch):
 
     assert result == []
     assert len(calls) == 1
+
+
+def test_approval_is_reported_and_returned_immediately_by_default(monkeypatch):
+    approval = {
+        "message_id": "om_approval",
+        "message_position": "75",
+        "create_time": "100",
+        "content": '{"status":"review_approved","summary":"ready"}',
+    }
+    events = []
+    monkeypatch.setattr(
+        WORKFLOW,
+        "inspect_messages",
+        lambda *_args: {
+            "messages": [approval],
+            "bot_messages": [approval],
+            "total": 1,
+        },
+    )
+
+    result = WORKFLOW.wait_for_feedback(
+        ["om_trigger"],
+        "cli_bot",
+        "ou_bot",
+        30,
+        3,
+        branch="fix/example",
+        head="a" * 40,
+        on_progress=events.append,
+    )
+
+    assert result["status"] == "review_approved"
+    assert result["approval_settled"] is True
+    assert len(events) == 1
+    assert events[0]["event"] == "feedback_detected"
+    assert events[0]["feedback"]["approval_settled"] is True
+    assert events[0]["head"] == "a" * 40
+
+
+def test_explicit_retraction_grace_emits_pending_then_settled(monkeypatch):
+    approval = {
+        "message_id": "om_approval",
+        "message_position": "75",
+        "create_time": "100",
+        "content": "结论：建议合并",
+    }
+    inspections = iter(
+        [
+            {"messages": [approval], "bot_messages": [approval], "total": 1},
+            {"messages": [approval], "bot_messages": [approval], "total": 1},
+        ]
+    )
+    clock = iter([0, 0, 0, 0, 0, 181, 181])
+    events = []
+    monkeypatch.setattr(WORKFLOW, "inspect_messages", lambda *_args: next(inspections))
+    monkeypatch.setattr(WORKFLOW.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(WORKFLOW.time, "sleep", lambda _seconds: None)
+
+    result = WORKFLOW.wait_for_feedback(
+        ["om_trigger"],
+        "cli_bot",
+        "ou_bot",
+        300,
+        3,
+        approval_settle_seconds=180,
+        on_progress=events.append,
+    )
+
+    assert [event["event"] for event in events] == [
+        "feedback_detected",
+        "feedback_settled",
+    ]
+    assert "approval_settled" not in events[0]["feedback"]
+    assert result["approval_settled"] is True
+
+
+def test_pending_approval_can_resume_remaining_grace(monkeypatch):
+    pending = {
+        "status": "waiting_confirmation",
+        "message_id": "om_pending",
+        "consumed_message_ids": ["om_pending"],
+    }
+    events = []
+    clock = iter([0, 0, 0, 0])
+    monkeypatch.setattr(
+        WORKFLOW,
+        "inspect_messages",
+        lambda *_args: {"messages": [], "bot_messages": [], "total": 0},
+    )
+    monkeypatch.setattr(WORKFLOW.time, "monotonic", lambda: next(clock))
+
+    result = WORKFLOW.wait_for_feedback(
+        ["om_trigger"],
+        "cli_bot",
+        "ou_bot",
+        30,
+        3,
+        approval_settle_seconds=10,
+        initial_provisional=pending,
+        initial_provisional_elapsed_seconds=15,
+        on_progress=events.append,
+    )
+
+    assert result["approval_settled"] is True
+    assert result["consumed_message_ids"] == ["om_pending"]
+    assert events[0]["event"] == "feedback_settled"
+
+
+def test_chat_scan_runs_less_often_than_thread_poll(monkeypatch):
+    clock = iter([0, 0, 0, 1, 5])
+    thread_calls = []
+    chat_calls = []
+    monkeypatch.setattr(WORKFLOW.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(WORKFLOW.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        WORKFLOW,
+        "inspect_messages",
+        lambda *_args: thread_calls.append(True)
+        or {"messages": [], "bot_messages": [], "total": 0},
+    )
+    monkeypatch.setattr(
+        WORKFLOW,
+        "inspect_chat_bot_messages",
+        lambda *_args: chat_calls.append(True) or [],
+    )
+
+    result = WORKFLOW.wait_for_feedback(
+        ["om_trigger"],
+        "cli_bot",
+        "ou_bot",
+        5,
+        3,
+        "oc_chat",
+        74,
+        chat_scan_interval=30,
+    )
+
+    assert result["status"] == "timeout"
+    assert len(thread_calls) == 2
+    assert len(chat_calls) == 1
+
+
+def test_progress_state_persists_pending_feedback_and_clears_after_settlement(tmp_path):
+    path = tmp_path / "state.json"
+    state = {"seen_bot_message_ids": []}
+    feedback = {
+        "status": "waiting_confirmation",
+        "message_id": "om_pending",
+        "message_position": "75",
+        "consumed_message_ids": ["om_pending"],
+    }
+    detected = WORKFLOW.progress_event(
+        "feedback_detected", feedback, "fix/example", "a" * 40, 30
+    )
+
+    WORKFLOW.update_state_from_progress(path, state, detected)
+
+    saved = WORKFLOW.load_state(path)
+    assert saved["pending_feedback"]["message_id"] == "om_pending"
+    assert saved["seen_bot_message_ids"] == ["om_pending"]
+    assert saved["listener_after_position"] == 75
+
+    settled_feedback = {**feedback, "approval_settled": True}
+    settled = WORKFLOW.progress_event(
+        "feedback_settled", settled_feedback, "fix/example", "a" * 40, 30
+    )
+    WORKFLOW.update_state_from_progress(path, state, settled)
+
+    saved = WORKFLOW.load_state(path)
+    assert "pending_feedback" not in saved
+    assert "pending_feedback_observed_at_epoch" not in saved
+
+
+def test_lark_cli_timeout_is_explicit(monkeypatch):
+    def timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="lark-cli", timeout=30)
+
+    monkeypatch.setattr(WORKFLOW, "lark_command_prefix", lambda: ["lark-cli"])
+    monkeypatch.setattr(WORKFLOW.subprocess, "run", timeout)
+
+    with pytest.raises(WORKFLOW.WorkflowError, match="超过 30 秒"):
+        WORKFLOW.run_lark(["im", "+messages-mget"])
+
+
+def test_legacy_approval_settle_flag_maps_to_retraction_grace():
+    parser = WORKFLOW.build_parser()
+
+    legacy = parser.parse_args(["wait", "--approval-settle", "12"])
+    current = parser.parse_args(["wait", "--retraction-grace", "7"])
+
+    assert legacy.retraction_grace == 12
+    assert current.retraction_grace == 7
+
+
+def test_progress_event_uses_stderr_and_keeps_stdout_clean(capsys):
+    WORKFLOW.emit_progress_event({"event": "feedback_detected", "status": "review_approved"})
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert '"event": "feedback_detected"' in captured.err
