@@ -33,7 +33,7 @@ Ordinary implementation details that are established by code, tests, or API cont
 - Bind every review request and completion record to the full current SHA.
 - Save the trigger message ID, listener cursor, bot identity, and consumed message IDs locally.
 - Do not resend automatically after a timeout or API error; inspect existing messages first.
-- Require the Review Agent's approval/confirmation status to remain stable through the configured settlement window.
+- Require the Review Agent's approval/confirmation result to satisfy the bridge's configured retraction grace. The default grace is zero; any nonzero grace delays completion but not immediate feedback reporting.
 - A stale card, user paraphrase, or approval for another SHA cannot complete the requirement.
 
 ## Recurring execution

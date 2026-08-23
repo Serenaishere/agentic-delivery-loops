@@ -32,7 +32,7 @@ flowchart LR
     M --> L
     L --> B
     B -->|changes required| C
-    B -->|settled approval| D
+    B -->|approval event| D
     D -->|next independent item| Q
     G --> H[Human merge decision]
 ```
@@ -49,6 +49,8 @@ flowchart LR
 - 将评审轮次绑定到分支和完整 commit SHA；
 - 同时读取根消息嵌套回复和群位置游标之后的新消息；
 - 对消息 ID 去重，并用机器人稳定身份识别发送者；
+- 反馈一经识别就立即输出事件，默认不再静默等待固定稳定窗口；
+- 根话题快速轮询、全群低频兜底扫描，避免每轮重复承担昂贵全群查询；
 - 处理整改、批准、确认卡、撤回、未知回复、超时和 API 错误；
 - 在同一分支、同一 MR 上持续复审；
 - 不自动合并，也不代替用户点击确认卡。
@@ -64,7 +66,7 @@ flowchart LR
 - 完成实现、测试、commit、push 和 MR；
 - 调用 Agent Review Bridge，并根据评审反馈继续修改；
 - 把分支、MR、SHA、评审消息和状态持久化到本地；
-- 在当前 SHA 获得稳定批准后释放活动槽并领取下一条；
+- 在当前 SHA 获得批准且满足可配置撤回宽限期后释放活动槽并领取下一条；
 - 用互斥锁和状态机支持 Goal、自动化任务或调度器反复唤醒；
 - 遇到产品语义、权限、数据或生产风险时转人工。
 
@@ -105,6 +107,7 @@ Copy-Item -Recurse "$repoRoot\skills\requirements-delivery-loop" `
 $env:AGENT_REVIEW_CHAT_NAME = "review-group"
 $env:AGENT_REVIEW_BOT_NAME = "review-bot"
 $env:AGENT_REVIEW_TARGET_BRANCH = "main"
+$env:AGENT_REVIEW_RETRACTION_GRACE_SECONDS = "0"
 ```
 
 真实群名、机器人名、内部 GitLab 地址、消息 ID 和运行状态都不应提交到本项目。
@@ -135,7 +138,7 @@ python scripts/security_scan.py
 
 ## 当前范围
 
-当前版本提供 Codex Skill 编排和确定性 Python 助手。它不是常驻服务，也不直接托管飞书或 Multica 凭据。持续执行依赖 Codex Goal、自动化任务或其他调度器反复唤醒；即使发生中断，持久化状态和互斥锁也用于恢复原任务，而不是重新开始。
+当前版本提供 Codex Skill 编排和确定性 Python 助手。它不是常驻服务，也不直接托管飞书或 Multica 凭据。反馈在监听进程识别后立即输出；监听进程退出后到达的新消息，仍依赖 Codex Goal、自动化任务或其他调度器再次唤醒并从持久化游标恢复。即使发生中断，持久化状态和互斥锁也用于恢复原任务，而不是重新开始。
 
 ## License
 

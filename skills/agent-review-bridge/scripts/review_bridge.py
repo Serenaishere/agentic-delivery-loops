@@ -15,8 +15,9 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
@@ -30,8 +31,12 @@ DEFAULT_STATE_ROOT = Path(
     )
 )
 DEFAULT_TIMEOUT_SECONDS = 600
-DEFAULT_INTERVAL_SECONDS = 10
-DEFAULT_APPROVAL_SETTLE_SECONDS = 180
+DEFAULT_INTERVAL_SECONDS = 3
+DEFAULT_CHAT_SCAN_INTERVAL_SECONDS = 30
+DEFAULT_RETRACTION_GRACE_SECONDS = int(
+    os.environ.get("AGENT_REVIEW_RETRACTION_GRACE_SECONDS", "0")
+)
+DEFAULT_LARK_TIMEOUT_SECONDS = int(os.environ.get("AGENT_REVIEW_LARK_TIMEOUT_SECONDS", "30"))
 IDEMPOTENCY_SCHEMA_VERSION = 3
 
 
@@ -257,11 +262,18 @@ def decode_process_output(output: bytes) -> str:
 
 def run_lark(arguments: list[str]) -> dict[str, Any]:
     command = [*lark_command_prefix(), *arguments, "--format", "json"]
-    process = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-    )
+    try:
+        process = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            timeout=DEFAULT_LARK_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkflowError(
+            f"lark-cli 子命令 {' '.join(arguments[:2])} 超过 "
+            f"{DEFAULT_LARK_TIMEOUT_SECONDS} 秒未完成"
+        ) from exc
     stdout = decode_process_output(process.stdout)
     stderr = decode_process_output(process.stderr)
     if process.returncode != 0:
@@ -568,6 +580,33 @@ def feedback_result(
     return result
 
 
+def now_iso() -> str:
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+
+
+def progress_event(
+    event: str,
+    feedback: dict[str, Any],
+    branch: str,
+    head: str,
+    retraction_grace_seconds: int,
+) -> dict[str, Any]:
+    """Build a machine-readable progress event without changing final stdout."""
+    return {
+        "event": event,
+        "observed_at": now_iso(),
+        "branch": branch,
+        "head": head,
+        "retraction_grace_seconds": max(0, retraction_grace_seconds),
+        "feedback": dict(feedback),
+    }
+
+
+def emit_progress_event(event: dict[str, Any]) -> None:
+    """Flush progress to stderr while reserving stdout for the final JSON result."""
+    print(json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
 def wait_for_feedback(
     message_ids: list[str],
     app_id: str,
@@ -581,12 +620,23 @@ def wait_for_feedback(
     branch: str = "",
     head: str = "",
     approval_settle_seconds: int = 0,
+    chat_scan_interval: int = DEFAULT_CHAT_SCAN_INTERVAL_SECONDS,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    initial_provisional: dict[str, Any] | None = None,
+    initial_provisional_elapsed_seconds: float = 0,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     seen = set(seen_bot_message_ids)
-    consumed: list[str] = []
-    provisional: dict[str, Any] | None = None
+    grace_seconds = max(0, approval_settle_seconds)
+    consumed: list[str] = list(
+        dict.fromkeys((initial_provisional or {}).get("consumed_message_ids") or [])
+    )
+    provisional = dict(initial_provisional) if initial_provisional else None
     settle_deadline: float | None = None
+    last_chat_scan_at: float | None = None
+    if provisional is not None:
+        remaining = max(0.0, grace_seconds - max(0.0, initial_provisional_elapsed_seconds))
+        settle_deadline = time.monotonic() + remaining
 
     def order_key(item: tuple[dict[str, Any], str]) -> tuple[int, int, str]:
         message, _source = item
@@ -598,16 +648,23 @@ def wait_for_feedback(
         return created, position, str(message.get("message_id") or "")
 
     while True:
+        iteration_started = time.monotonic()
         result = inspect_messages(message_ids, app_id, open_bot_id)
         candidates: list[tuple[dict[str, Any], str]] = [
             (message, "trigger_thread")
             for message in result["bot_messages"]
             if message.get("message_id") not in seen
         ]
-        if chat_id and after_position is not None:
+        chat_scan_due = (
+            last_chat_scan_at is None
+            or chat_scan_interval <= 0
+            or iteration_started - last_chat_scan_at >= chat_scan_interval
+        )
+        if chat_id and after_position is not None and chat_scan_due:
             chat_bot_messages = inspect_chat_bot_messages(
                 chat_id, app_id, open_bot_id, after_position
             )
+            last_chat_scan_at = iteration_started
             candidates.extend(
                 (message, "chat_scan")
                 for message in chat_bot_messages
@@ -636,16 +693,61 @@ def wait_for_feedback(
             feedback["consumed_message_ids"] = list(dict.fromkeys(consumed))
             if feedback["status"] in {"review_approved", "waiting_confirmation"}:
                 provisional = feedback
-                settle_deadline = time.monotonic() + max(0, approval_settle_seconds)
-                if approval_settle_seconds <= 0:
+                settle_deadline = time.monotonic() + grace_seconds
+                if grace_seconds <= 0:
                     feedback["approval_settled"] = True
+                    if on_progress is not None:
+                        on_progress(
+                            progress_event(
+                                "feedback_detected",
+                                feedback,
+                                branch,
+                                head,
+                                grace_seconds,
+                            )
+                        )
                     return feedback
+                if on_progress is not None:
+                    on_progress(
+                        progress_event(
+                            "feedback_detected",
+                            feedback,
+                            branch,
+                            head,
+                            grace_seconds,
+                        )
+                    )
             else:
+                if on_progress is not None:
+                    event_name = (
+                        "feedback_superseded"
+                        if provisional is not None
+                        else "feedback_detected"
+                    )
+                    on_progress(
+                        progress_event(
+                            event_name,
+                            feedback,
+                            branch,
+                            head,
+                            grace_seconds,
+                        )
+                    )
                 return feedback
         if provisional is not None and settle_deadline is not None:
             if time.monotonic() >= settle_deadline:
                 provisional["approval_settled"] = True
                 provisional["consumed_message_ids"] = list(dict.fromkeys(consumed))
+                if on_progress is not None:
+                    on_progress(
+                        progress_event(
+                            "feedback_settled",
+                            provisional,
+                            branch,
+                            head,
+                            grace_seconds,
+                        )
+                    )
                 return provisional
         if time.monotonic() >= deadline:
             timed_out: dict[str, Any] = {
@@ -675,6 +777,79 @@ def load_state(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def update_state_from_progress(
+    path: Path,
+    state: dict[str, Any],
+    event: dict[str, Any],
+) -> None:
+    """Persist observed feedback before exposing it to the caller."""
+    feedback = dict(event.get("feedback") or {})
+    consumed_ids = list(feedback.get("consumed_message_ids") or [])
+    if feedback.get("message_id") and not consumed_ids:
+        consumed_ids = [str(feedback["message_id"])]
+    if consumed_ids:
+        state["seen_bot_message_ids"] = list(
+            dict.fromkeys(
+                [
+                    *list(state.get("seen_bot_message_ids") or []),
+                    *consumed_ids,
+                ]
+            )
+        )
+    position = _position(feedback)
+    if position is not None:
+        state["listener_after_position"] = max(
+            int(state.get("listener_after_position") or 0),
+            position,
+        )
+    state["last_progress_event"] = event
+    grace_seconds = int(event.get("retraction_grace_seconds") or 0)
+    is_pending_approval = (
+        feedback.get("status") in {"review_approved", "waiting_confirmation"}
+        and not feedback.get("approval_settled")
+        and grace_seconds > 0
+    )
+    if is_pending_approval:
+        state["pending_feedback"] = feedback
+        state["pending_feedback_observed_at_epoch"] = time.time()
+        state["retraction_grace_seconds"] = grace_seconds
+    else:
+        state.pop("pending_feedback", None)
+        state.pop("pending_feedback_observed_at_epoch", None)
+    save_state(path, state)
+
+
+def state_progress_handler(
+    path: Path | None,
+    state: dict[str, Any] | None,
+) -> Callable[[dict[str, Any]], None]:
+    def handle(event: dict[str, Any]) -> None:
+        if path is not None and state is not None:
+            update_state_from_progress(path, state, event)
+        emit_progress_event(event)
+
+    return handle
+
+
+def add_wait_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL_SECONDS)
+    parser.add_argument(
+        "--chat-scan-interval",
+        type=int,
+        default=DEFAULT_CHAT_SCAN_INTERVAL_SECONDS,
+        help="群级兜底扫描间隔秒数；根消息仍按 --interval 快速轮询",
+    )
+    parser.add_argument(
+        "--retraction-grace",
+        "--approval-settle",
+        dest="retraction_grace",
+        type=int,
+        default=None,
+        help="批准后继续等待撤回消息的可选宽限期；默认 0 秒立即返回",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -696,24 +871,10 @@ def build_parser() -> argparse.ArgumentParser:
         child.add_argument("--chat-id")
         child.add_argument("--after-position", type=int)
         if command == "wait":
-            child.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-            child.add_argument("--interval", type=int, default=DEFAULT_INTERVAL_SECONDS)
-            child.add_argument(
-                "--approval-settle",
-                type=int,
-                default=DEFAULT_APPROVAL_SETTLE_SECONDS,
-                help="批准/确认卡出现后继续监听的稳定窗口秒数",
-            )
+            add_wait_arguments(child)
 
     run_parser = subparsers.add_parser("run", parents=[common_send], help="发送并等待一轮反馈")
-    run_parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    run_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL_SECONDS)
-    run_parser.add_argument(
-        "--approval-settle",
-        type=int,
-        default=DEFAULT_APPROVAL_SETTLE_SECONDS,
-        help="批准/确认卡出现后继续监听的稳定窗口秒数",
-    )
+    add_wait_arguments(run_parser)
     return parser
 
 
@@ -728,8 +889,12 @@ def _watch_context(
     open_bot_id = args.bot_open_id or state.get("bot_open_id") or ""
     chat_id = args.chat_id or state.get("chat_id") or ""
     after_position = args.after_position
-    if after_position is None and state.get("trigger_message_position") is not None:
-        after_position = int(state["trigger_message_position"])
+    if after_position is None:
+        saved_position = state.get("listener_after_position")
+        if saved_position is None:
+            saved_position = state.get("trigger_message_position")
+        if saved_position is not None:
+            after_position = int(saved_position)
     seen_bot_message_ids = list(state.get("seen_bot_message_ids") or [])
     branch = str(state.get("branch") or "")
     head = str(state.get("head") or "")
@@ -749,6 +914,27 @@ def _watch_context(
     )
 
 
+def resolve_retraction_grace(
+    configured: int | None,
+    state: dict[str, Any] | None = None,
+) -> int:
+    if configured is not None:
+        return max(0, configured)
+    if state and state.get("retraction_grace_seconds") is not None:
+        return max(0, int(state["retraction_grace_seconds"]))
+    return max(0, DEFAULT_RETRACTION_GRACE_SECONDS)
+
+
+def provisional_elapsed_seconds(state: dict[str, Any]) -> float:
+    started = state.get("pending_feedback_observed_at_epoch")
+    if started is None:
+        return 0
+    try:
+        return max(0.0, time.time() - float(started))
+    except (TypeError, ValueError):
+        return 0
+
+
 def main() -> int:
     # PowerShell 重定向时 Python 可能沿用 GBK；固定 UTF-8，避免正确解析后再次乱码输出。
     if hasattr(sys.stdout, "reconfigure"):
@@ -765,6 +951,7 @@ def main() -> int:
                 and existing_state.get("message_id") == sent["message_id"]
             )
             state = {
+                **(existing_state if same_review else {}),
                 **sent,
                 "message_ids": [sent["message_id"]],
                 "seen_bot_message_ids": (
@@ -773,6 +960,11 @@ def main() -> int:
                     else []
                 ),
             }
+            grace_seconds = resolve_retraction_grace(
+                getattr(args, "retraction_grace", None),
+                state,
+            )
+            state["retraction_grace_seconds"] = grace_seconds
             save_state(path, state)
             if not sent["trigger_verified"]:
                 raise WorkflowError(
@@ -790,15 +982,25 @@ def main() -> int:
                     args.interval,
                     sent["chat_id"],
                     (
-                        int(sent["trigger_message_position"])
-                        if sent["trigger_message_position"] is not None
+                        int(
+                            state.get("listener_after_position")
+                            or sent["trigger_message_position"]
+                        )
+                        if (
+                            state.get("listener_after_position") is not None
+                            or sent["trigger_message_position"] is not None
+                        )
                         else None
                     ),
                     state["seen_bot_message_ids"],
                     sent["branch_url"],
                     sent["branch"],
                     sent["head"],
-                    args.approval_settle,
+                    grace_seconds,
+                    args.chat_scan_interval,
+                    state_progress_handler(path, state),
+                    state.get("pending_feedback"),
+                    provisional_elapsed_seconds(state),
                 )
                 consumed_ids = list(feedback.get("consumed_message_ids") or [])
                 if feedback.get("message_id") and not consumed_ids:
@@ -815,6 +1017,7 @@ def main() -> int:
                     save_state(path, state)
                 result = {"state_file": str(path), **sent, "feedback": feedback}
         else:
+            watch_state = load_state(args.state_file) if args.state_file else {}
             (
                 message_ids,
                 app_id,
@@ -842,6 +1045,13 @@ def main() -> int:
                     "chat_bot_messages": chat_bot_messages,
                 }
             else:
+                grace_seconds = resolve_retraction_grace(
+                    args.retraction_grace,
+                    watch_state,
+                )
+                if args.state_file:
+                    watch_state["retraction_grace_seconds"] = grace_seconds
+                    save_state(args.state_file, watch_state)
                 result = wait_for_feedback(
                     message_ids,
                     app_id,
@@ -854,7 +1064,11 @@ def main() -> int:
                     branch_url,
                     branch,
                     head,
-                    args.approval_settle,
+                    grace_seconds,
+                    args.chat_scan_interval,
+                    state_progress_handler(args.state_file, watch_state),
+                    watch_state.get("pending_feedback"),
+                    provisional_elapsed_seconds(watch_state),
                 )
                 consumed_ids = list(result.get("consumed_message_ids") or [])
                 if result.get("message_id") and not consumed_ids:
